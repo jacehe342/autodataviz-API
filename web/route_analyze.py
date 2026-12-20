@@ -18,6 +18,7 @@ All display text and comments are in English.
 import os
 import time
 from datetime import datetime
+
 from fastapi import APIRouter, Form, HTTPException
 from fastapi.responses import HTMLResponse, FileResponse
 
@@ -28,21 +29,27 @@ from analyze import (
     render_report_to_html,
 )
 from file_export.export_handler import ReportExporter
+from history.recorder import record_quick_analysis, record_structured_report
+
+# Import active dataset helpers
+from web.route_upload import (
+    get_active_dataset_name,
+    get_active_dataset_path,
+    get_active_dataset_extension,
+)
+
+# Import the database helper for export records
+from database.records import insert_export_record
 
 router = APIRouter()
 
 # Initialize the report exporter targeting the 'file_export' folder
 exporter = ReportExporter(output_dir="file_export")
 
-# ─────────────────────────────────────────────────────────────────────
-# Dataset path constant
-# ─────────────────────────────────────────────────────────────────────
-ACTIVE_DATASET_PATH = "uploads/active_dataset.xlsx"
-
 
 def _dataset_exists() -> bool:
     """Check whether the user has uploaded an active dataset."""
-    return os.path.exists(ACTIVE_DATASET_PATH)
+    return os.path.exists(get_active_dataset_path())
 
 
 def _missing_dataset_response() -> str:
@@ -73,8 +80,22 @@ async def analyze_dataset(prompt: str = Form(...)):
     if not _dataset_exists():
         return _missing_dataset_response()
 
+    # Resolve the current dataset path and its actual extension
+    dataset_path = get_active_dataset_path()
+    dataset_extension = get_active_dataset_extension()
+
     text_report, chart_image_path = analyze_data_with_deepseek(
-        ACTIVE_DATASET_PATH, ".xlsx", prompt
+        dataset_path,
+        dataset_extension,
+        prompt,
+    )
+
+    # Persist this analysis so it can be reviewed later from the history view
+    record_quick_analysis(
+        prompt=prompt,
+        text_report=text_report,
+        chart_path=chart_image_path,
+        dataset_name=get_active_dataset_name(),
     )
 
     html_parts = ['<div class="space-y-4">']
@@ -140,13 +161,24 @@ async def generate_structured_report(
     rtype = ReportType.from_string(report_type)
 
     try:
+        # Resolve the current dataset path and its actual extension
+        dataset_path = get_active_dataset_path()
+        dataset_extension = get_active_dataset_extension()
+
         # Generate the structured report
         generator = ReportGenerator()
         report = generator.generate(
-            file_path=ACTIVE_DATASET_PATH,
-            ext=".xlsx",
+            file_path=dataset_path,
+            ext=dataset_extension,
             user_prompt=prompt,
             report_type=rtype,
+        )
+
+        # Persist the structured report so it can be revisited from history
+        record_structured_report(
+            prompt=prompt,
+            report=report,
+            dataset_name=get_active_dataset_name(),
         )
 
         # Render to HTML
@@ -229,23 +261,43 @@ async def export_analysis_report(report_data: dict):
 
         if export_format == "html":
             file_path = exporter.save_html_report(content, filename=filename)
+
         elif export_format == "json":
             payload = {
                 "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "content": content,
             }
             file_path = exporter.save_json_report(payload, filename=filename)
+
         elif export_format == "txt":
             file_path = exporter.save_text_report(content, filename=filename)
+
         else:
             file_path = exporter.save_markdown_report(content, filename=filename)
+
+        # Collect export metadata after the file has been successfully created
+        file_name = os.path.basename(file_path)
+        content_size = os.path.getsize(file_path)
+
+        # Save export metadata into MySQL
+        try:
+            insert_export_record(
+                file_name=file_name,
+                export_format=export_format,
+                content_size=content_size,
+            )
+
+        except Exception as exc:
+            # Export success must not be affected by history recording failure
+            print(f"[export_history] Failed to save export record: {exc}")
 
         return {
             "status": "success",
             "message": "Report exported and saved to file_export successfully",
             "file_path": f"/{file_path}",
-            "file_name": os.path.basename(file_path),
+            "file_name": file_name,
         }
+
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -258,6 +310,8 @@ async def download_exported_file(file_name: str):
     # Prevent path traversal — only serve files inside the export directory
     safe_name = os.path.basename(file_name)
     file_path = os.path.join("file_export", safe_name)
+
     if os.path.exists(file_path):
         return FileResponse(file_path, filename=safe_name)
+
     raise HTTPException(status_code=404, detail="File not found in export directory")
