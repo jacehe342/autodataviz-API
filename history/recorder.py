@@ -27,6 +27,9 @@ from history.models import (
 )
 from history.store import HISTORY_CHART_DIR, history_store
 
+# Import the database helper for generated chart records
+from database.records import insert_chart_record
+
 # Maximum length of an auto-generated history title
 _MAX_TITLE_LENGTH = 90
 
@@ -71,6 +74,28 @@ def _snapshot_chart(source_path: Optional[str], record_id: str) -> Optional[str]
     return f"{HISTORY_CHART_DIR}/{target_name}"
 
 
+def _save_chart_history(record: HistoryRecord) -> None:
+    """
+    Save chart metadata after the main history record is stored.
+
+    The record ID connects the generated chart to its analysis history.
+    """
+
+    if not record.chart_path:
+        return
+
+    try:
+        insert_chart_record(
+            record_id=record.id,
+            chart_path=record.chart_path,
+            chart_type="matplotlib",
+        )
+
+    except Exception as exc:
+        # Chart history failure must not interrupt the main analysis flow
+        print(f"[history] Failed to save chart history: {exc}")
+
+
 def _quick_title(prompt: str) -> str:
     """Derive a short title from the user's prompt."""
     compact = " ".join((prompt or "").split())
@@ -111,7 +136,16 @@ def record_quick_analysis(
             raw_text=text_report or "",
             chart_path=_snapshot_chart(chart_path, record_id),
         )
-        return history_store.add(record)
+
+        # Save the main analysis history record first
+        saved_record = history_store.add(record)
+
+        # Save chart metadata only when the history record was stored
+        if saved_record:
+            _save_chart_history(saved_record)
+
+        return saved_record
+
     except Exception as exc:  # noqa: BLE001 - history must never break analysis
         print(f"[history] Failed to record quick analysis: {exc}")
         return None
@@ -136,7 +170,7 @@ def record_structured_report(
     try:
         record_id = _new_record_id()
 
-        # Serialize report sections into plain dictionaries for JSON storage
+        # Serialize report sections into plain dictionaries (stored as JSON)
         sections = [
             {"title": section.title, "content": section.content, "level": section.level}
             for section in getattr(report, "sections", [])
@@ -165,7 +199,16 @@ def record_structured_report(
             sections=sections,
             chart_path=_snapshot_chart(chart_source, record_id),
         )
-        return history_store.add(record)
+
+        # Save the main structured report history record first
+        saved_record = history_store.add(record)
+
+        # Save chart metadata only when the history record was stored
+        if saved_record:
+            _save_chart_history(saved_record)
+
+        return saved_record
+
     except Exception as exc:  # noqa: BLE001 - history must never break analysis
         print(f"[history] Failed to record structured report: {exc}")
         return None
