@@ -11,6 +11,7 @@ import os
 import re
 import pandas as pd
 import matplotlib
+import json
 matplotlib.use("Agg")  # Non-interactive backend for server environments
 import matplotlib.pyplot as plt
 from openai import OpenAI
@@ -116,27 +117,42 @@ def _call_api(system_prompt: str, df_preview: str, user_message: str) -> str:
     except Exception as e:
         return f"### DeepSeek API Error\nDetails: {str(e)}"
 
+def _load_dataset(file_path, ext=None):
+    """Load CSV, Excel, or JSON datasets."""
 
-def _load_dataset(file_path: str, ext: str) -> pd.DataFrame | None:
-    """
-    Load a dataset from disk into a pandas DataFrame.
+    if ext is None:
+        ext = "." + file_path.rsplit(".", 1)[-1].lower()
 
-    Returns None (and prints the error) if loading fails.
-    """
-    try:
-        if ext in (".xlsx", ".xls"):
-            return pd.read_excel(file_path)
-        elif ext == ".csv":
-            return pd.read_csv(file_path)
-        else:
-            # Fallback: try Excel first, then CSV
-            try:
-                return pd.read_excel(file_path)
-            except Exception:
-                return pd.read_csv(file_path)
-    except Exception as e:
-        print(f"[_load_dataset] Failed to load {file_path}: {e}")
-        return None
+    ext = ext.lower()
+
+    if ext == ".csv":
+        return pd.read_csv(file_path)
+
+    elif ext in {".xlsx", ".xls"}:
+        return pd.read_excel(file_path)
+
+    elif ext == ".json":
+        try:
+            return pd.read_json(file_path)
+        except ValueError:
+            with open(file_path, "r", encoding="utf-8-sig") as f:
+                data = json.load(f)
+
+            if isinstance(data, list):
+                return pd.DataFrame(data)
+
+            if isinstance(data, dict):
+                records = data.get("data", data.get("records"))
+
+                if isinstance(records, list):
+                    return pd.DataFrame(records)
+
+                return pd.DataFrame(data)
+
+            raise ValueError("Unsupported JSON dataset structure.")
+
+    else:
+        raise ValueError(f"Unsupported file format: {ext}")
 
 
 def _build_preview(df: pd.DataFrame) -> str:
